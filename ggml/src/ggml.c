@@ -46,6 +46,13 @@
 
 #define IK_PRINT_TIMING 0
 
+// portable thread-local storage class (GCC/Clang use __thread, MSVC C uses __declspec(thread))
+#if defined(_MSC_VER)
+#define GGML_THREAD_LOCAL __declspec(thread)
+#else
+#define GGML_THREAD_LOCAL __thread
+#endif
+
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -5117,6 +5124,143 @@ inline static void ggml_critical_section_start(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// NUMA-aware hierarchical barrier (ported from github.com/mikechambers84/ik_llama.cpp, branch numa-mirror, 1f70c735)
+//
+// The default flat barrier has every thread hammer a single shared cache line. On a
+// multi-socket box that line ping-pongs across the interconnect on every op.
+// When threads are pinned per node (--numa distribute: worker ith runs on node ith % n_nodes),
+// this 2-level barrier instead syncs threads within a node on a *node-local* line, then has one
+// leader per node do a small cross-node sync — cutting cross-socket contention from O(threads) to O(nodes).
+// GGML_NUMA_FLAT_BARRIER=1 keeps the flat barrier (for A/B in the same binary).
+// ---------------------------------------------------------------------------
+#define GGML_NUMA_BARRIER_LINE 64
+struct ggml_numa_barrier_node {
+    atomic_int arrive;
+    char pad0[GGML_NUMA_BARRIER_LINE - sizeof(atomic_int)];
+    atomic_int release;
+    char pad1[GGML_NUMA_BARRIER_LINE - sizeof(atomic_int)];
+};
+
+static struct {
+    struct ggml_numa_barrier_node * node[GGML_NUMA_MAX_NODES]; // node[k] lives in node-k memory
+    atomic_int global_arrive;
+    char pad[GGML_NUMA_BARRIER_LINE];
+    atomic_int global_release;
+    int node_nth[GGML_NUMA_MAX_NODES];
+    int n_leaders;
+    int active;
+} g_numa_barrier;
+
+static GGML_THREAD_LOCAL int tl_numa_node = 0; // this thread's NUMA node (set in set_numa_thread_affinity)
+
+static inline void ggml_numa_spin_pause(void) {
+#if defined(__SSE3__)
+    _mm_pause();
+#elif defined __ARM_NEON
+    __asm__ __volatile__("isb\n");
+#endif
+}
+
+static void ggml_numa_hier_barrier(void) {
+    const int node    = tl_numa_node;
+    const int node_nth = g_numa_barrier.node_nth[node];
+
+    // ---- intra-node level (node-local cache line) ----
+    if (node_nth > 1) {
+        struct ggml_numa_barrier_node * nb = g_numa_barrier.node[node];
+        const int rel_old = atomic_load(&nb->release);
+        if (atomic_fetch_add(&nb->arrive, 1) != node_nth - 1) {
+            // follower: wait for this node's leader to release us
+            while (atomic_load(&nb->release) == rel_old) {
+                ggml_numa_spin_pause();
+            }
+            return;
+        }
+        // last arriver on this node becomes the leader
+        atomic_store(&nb->arrive, 0);
+    }
+
+    // ---- cross-node level (only one leader per node participates) ----
+    const int n_leaders = g_numa_barrier.n_leaders;
+    if (n_leaders > 1) {
+        const int g_old = atomic_load(&g_numa_barrier.global_release);
+        if (atomic_fetch_add(&g_numa_barrier.global_arrive, 1) == n_leaders - 1) {
+            atomic_store(&g_numa_barrier.global_arrive, 0);
+            atomic_fetch_add(&g_numa_barrier.global_release, 1); // release all leaders
+        } else {
+            while (atomic_load(&g_numa_barrier.global_release) == g_old) {
+                ggml_numa_spin_pause();
+            }
+        }
+    }
+
+    // release this node's followers
+    if (node_nth > 1) {
+        atomic_fetch_add(&g_numa_barrier.node[node]->release, 1);
+    }
+}
+
+// Configure the hierarchical barrier for the given thread count. Called single-threaded from
+// ggml_graph_compute before workers start. Allocates the node-local counter lines once.
+// Active exactly when the NUMA-local MoE/copy paths are: strategy DISTRIBUTE, >= 2 nodes and no
+// explicit CPU-affinity list (which breaks worker ith -> node ith % n_nodes); otherwise flat barrier.
+static void ggml_numa_barrier_setup(int n_threads, const struct ggml_cplan * cplan) {
+    static int flat = -1;
+    if (flat < 0) {
+        const char * s = getenv("GGML_NUMA_FLAT_BARRIER");
+        flat = s != NULL && atoi(s) != 0;
+        if (flat) {
+            fprintf(stderr, "%s: GGML_NUMA_FLAT_BARRIER set, two-level NUMA barrier off\n", __func__);
+        }
+    }
+    if (flat || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE || g_state.numa.n_nodes < 2 || n_threads <= 1 ||
+        (cplan && cplan->cpu_affinity && cplan->n_cpu_affinity > 0)) {
+        g_numa_barrier.active = 0;
+        return;
+    }
+    const int n = (int) g_state.numa.n_nodes;
+#if defined(__gnu_linux__) && defined(SYS_mbind)
+    if (g_numa_barrier.node[0] == NULL) {
+        const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+        for (int k = 0; k < n; ++k) {
+            // node-local so the intra-node sync never crosses the interconnect (MPOL_BIND before the first touch; mmap is zeroed)
+            void * p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            const unsigned long mask = 1ul << k;
+            if (p == MAP_FAILED || syscall(SYS_mbind, p, (unsigned long) pg, (unsigned long) MPOL_BIND,
+                                           &mask, (unsigned long) (8*sizeof(mask)), 0ul) != 0) {
+                // allocation failed: undo and fall back to the flat barrier instead of risking
+                // a NULL deref in ggml_numa_hier_barrier()
+                if (p != MAP_FAILED) munmap(p, pg);
+                for (int j = 0; j < k; ++j) {
+                    munmap(g_numa_barrier.node[j], pg);
+                    g_numa_barrier.node[j] = NULL;
+                }
+                g_numa_barrier.active = 0;
+                return;
+            }
+            g_numa_barrier.node[k] = (struct ggml_numa_barrier_node *) p;
+        }
+        atomic_store(&g_numa_barrier.global_arrive, 0);
+        atomic_store(&g_numa_barrier.global_release, 0);
+        fprintf(stderr, "%s: two-level NUMA barrier on (%d nodes; GGML_NUMA_FLAT_BARRIER=1 disables)\n", __func__, n);
+    }
+#else
+    g_numa_barrier.active = 0;
+    return;
+#endif
+    int leaders = 0;
+    for (int k = 0; k < n; ++k) {
+        // modulo split, identical to set_numa_thread_affinity (DISTRIBUTE): worker ith runs on node ith % n
+        g_numa_barrier.node_nth[k] = k < n_threads ? (n_threads - k + n - 1) / n : 0;
+        if (g_numa_barrier.node_nth[k] > 0) {
+            ++leaders;
+        }
+    }
+    g_numa_barrier.n_leaders = leaders;
+    g_numa_barrier.active = 1;
+}
+
 static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) {
     if (shared->n_threads == 1) {
         return;
@@ -5156,14 +5300,28 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
     if (shared->n_threads == 1) {
         return;
     }
+    // prompt processing (large batch) is compute-bound; keep its original barrier. Only token
+    // generation (small batch) was barrier-bound, so that's the only path the hierarchical
+    // barrier replaces.
     if (shared && shared->n_batch > 32) {
         ggml_barrier_impl(shared);
+        return;
+    }
+    if (g_numa_barrier.active) {
+        ggml_numa_hier_barrier();
         return;
     }
     #pragma omp barrier
 }
 #else
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+    if (shared->n_threads == 1) {
+        return;
+    }
+    if (g_numa_barrier.active && !(shared && shared->n_batch > 32)) {
+        ggml_numa_hier_barrier();
+        return;
+    }
     ggml_barrier_impl(shared);
 }
 #endif
@@ -31042,6 +31200,7 @@ static void set_numa_thread_affinity(int thread_n) {
         case GGML_NUMA_STRATEGY_DISTRIBUTE:
             // run thread on node_num thread_n / (threads per node)
             node_num = thread_n % g_state.numa.n_nodes;
+            tl_numa_node = node_num; // remember our node for the hierarchical barrier
             break;
         case GGML_NUMA_STRATEGY_ISOLATE:
             // run thread on current_node
@@ -31750,6 +31909,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
                 state_shared.n_threads = n_threads;
+                // configure the NUMA-aware barrier for this thread count (single-threaded here;
+                // the implicit barrier ending this 'single' publishes it to all workers)
+                ggml_numa_barrier_setup(n_threads, cplan);
             }
 
             struct ggml_compute_state worker = {
@@ -31782,6 +31944,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             .shared = &state_shared,
         };
     }
+
+    ggml_numa_barrier_setup(n_threads, cplan); // configure NUMA-aware barrier before workers start
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {
