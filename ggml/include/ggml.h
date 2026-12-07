@@ -976,12 +976,6 @@ extern "C" {
     GGML_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
     // --numa distribute: bind row band k of every expert of a 3-D expert stack to node k (call before first touch)
     GGML_API bool    ggml_numa_bind_experts(const struct ggml_tensor * t);
-    // --numa distribute: keep one copy of a contiguous weight on every NUMA node (copy k bound to node k); CPU mul_mat
-    // workers then read the copy of their own node. Returns the bytes per copy (0 = not copied). bytes_on_node[k]
-    // (GGML_NUMA_MAX_NODES entries) gets the bytes of copy k found on node k, *bytes_off_node those found elsewhere.
-    GGML_API size_t  ggml_numa_copy_tensor(const struct ggml_tensor * t, size_t * bytes_on_node, size_t * bytes_off_node);
-    // drop the copies of every tensor whose data lies in [base, base + size) (call before freeing that buffer)
-    GGML_API void    ggml_numa_copy_release(const void * base, size_t size);
 
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);

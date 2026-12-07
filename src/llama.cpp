@@ -436,9 +436,6 @@ llama_model::~llama_model() {
             ggml_backend_cuda_unregister_host_buffer(ggml_backend_buffer_get_base(buf));
         }
 #endif
-        if (ggml_backend_buffer_is_host(buf)) {
-            ggml_numa_copy_release(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf));
-        }
         ggml_backend_buffer_free(buf);
     }
     while (!lora_adapters.empty()) {
@@ -5883,38 +5880,6 @@ static bool llm_load_tensors(
 
     // Prism ternary Hadamard rotations
     llm_load_hadamard(ml, model);
-
-    if (!dry_run) {
-        // --numa distribute: one copy per NUMA node of the dense weights read for every token (attention projections,
-        // dense and shared-expert FFN, expert router, output matrix), made after every in-place change above; CPU
-        // mul_mat workers read the copy of their own node (experts are banded instead)
-        std::vector<ggml_tensor *> dense;
-        for (auto & layer : model.layers) {
-            for (ggml_tensor * t : { layer.wqkv, layer.wq, layer.wk, layer.wv, layer.wo,
-                                     layer.ffn_gate, layer.ffn_down, layer.ffn_up,
-                                     layer.ffn_gate_shexp, layer.ffn_down_shexp, layer.ffn_up_shexp,
-                                     layer.ffn_gate_inp }) dense.push_back(t);
-        }
-        dense.push_back(model.output);
-        size_t n_copied = 0, bytes = 0, bytes_off = 0, bytes_on[8] = { 0 }; // 8 = GGML_NUMA_MAX_NODES
-        for (ggml_tensor * t : dense) {
-            if (!t || t->view_src || t->extra || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) || ggml_n_dims(t) != 2) {
-                continue;
-            }
-            if (size_t nb = ggml_numa_copy_tensor(t, bytes_on, &bytes_off); nb > 0) {
-                ++n_copied;
-                bytes += nb;
-            }
-        }
-        if (n_copied > 0) {
-            std::string on;
-            for (int k = 0; k < 8; ++k) {
-                if (bytes_on[k] > 0) on += format(" node %d %.2f MiB,", k, bytes_on[k]/1024.0/1024.0);
-            }
-            LLAMA_LOG_INFO("%s: NUMA copies: %zu tensors, %.2f MiB per node; pages found on their own node:%s elsewhere %.2f MiB\n",
-                    __func__, n_copied, bytes/1024.0/1024.0, on.c_str(), bytes_off/1024.0/1024.0);
-        }
-    }
 
     // loading time will be recalculate after the first eval, so
     // we take page faults deferred by mmap() into consideration
