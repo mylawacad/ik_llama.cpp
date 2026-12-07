@@ -41,6 +41,7 @@
 #include <signal.h>
 #if defined(__gnu_linux__)
 #include <syscall.h>
+#include <linux/mempolicy.h>
 #endif
 
 #define IK_PRINT_TIMING 0
@@ -3236,6 +3237,8 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+
+    atomic_int numa_chunk[8]; // per-NUMA-node chunk counters for MoE ops (8 = GGML_NUMA_MAX_NODES)
 };
 
 struct ggml_compute_state {
@@ -5252,6 +5255,52 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
 bool ggml_is_numa(void) {
     return g_state.numa.n_nodes > 1;
+}
+
+// NUMA-local MoE: rows [band_row(k), band_row(k+1)) of every expert live on node k and are
+// computed only by the workers of node k (with --numa distribute worker ith runs on node ith % n_nodes).
+// Band edges are multiples of 32 rows, so every band holds whole iqk row groups (num_rows <= 16).
+static bool g_numa_moe_split = false;
+
+static inline int64_t ggml_numa_band_row(int64_t nr, int k, int n) {
+    return k >= n ? nr : (nr*k/n) & ~(int64_t)31;
+}
+
+static int ggml_numa_moe_nodes(const struct ggml_compute_params * params, int64_t nr) {
+    const int n = (int) g_state.numa.n_nodes;
+    if (g_numa_moe_split && n > 1 && g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE &&
+        params->nth >= n && nr >= 32*n && (!params->shared->cplan || !params->shared->cplan->cpu_affinity || params->shared->cplan->n_cpu_affinity <= 0)) {
+        return n;
+    }
+    return 1;
+}
+
+bool ggml_numa_bind_experts(const struct ggml_tensor * t) {
+#if defined(__gnu_linux__) && defined(SYS_mbind)
+    const int n = (int) g_state.numa.n_nodes;
+    if (n < 2 || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE || !t->data ||
+        t->ne[2] < 2 || t->ne[3] != 1 || t->ne[1] < 32*n || t->nb[2] != t->ne[1]*t->nb[1]) {
+        return false;
+    }
+    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (int64_t e = 0; e < t->ne[2]; ++e) {
+        for (int k = 0; k < n; ++k) {
+            // both ends rounded down to a page: the bands tile the slab, a boundary page goes to the upper band
+            const uintptr_t p0 = ((uintptr_t) t->data + e*t->nb[2] + ggml_numa_band_row(t->ne[1], k,     n)*t->nb[1]) & ~(pg - 1);
+            const uintptr_t p1 = ((uintptr_t) t->data + e*t->nb[2] + ggml_numa_band_row(t->ne[1], k + 1, n)*t->nb[1]) & ~(pg - 1);
+            const unsigned long mask = 1ul << k;
+            if (p1 > p0 && syscall(SYS_mbind, (void *) p0, (unsigned long) (p1 - p0), (unsigned long) MPOL_BIND,
+                                   &mask, (unsigned long) (8*sizeof(mask)), (unsigned long) MPOL_MF_MOVE) != 0) {
+                return false;
+            }
+        }
+    }
+    g_numa_moe_split = true;
+    return true;
+#else
+    UNUSED(t);
+    return false;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -19584,6 +19633,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        for (int n = 0; n < 8; ++n) atomic_store(&params->shared->numa_chunk[n], 0);
     }
 
     ggml_barrier(params);
@@ -19599,6 +19649,26 @@ static void ggml_compute_forward_mul_mat_id(
         int total_chunks = 0;
         for (int a = 0; a < n_as; a++) {
             if (matrix_row_counts[a] > 0) total_chunks += chunks_per_expert;
+        }
+
+        const int n_numa = ggml_numa_moe_nodes(params, ne01);
+        if (n_numa > 1) {
+            // node k computes only its row band of every used expert, from its own chunk counter
+            const int node = ith % n_numa;
+            const int64_t r0 = ggml_numa_band_row(ne01, node, n_numa), r1 = ggml_numa_band_row(ne01, node + 1, n_numa);
+            const int cpe    = MAX(1, MIN((nth - node + n_numa - 1)/n_numa, (int)((r1 - r0)/32)));
+            const int n_used = total_chunks/chunks_per_expert;
+            int a = -1, u = -1;
+            for (int c = atomic_fetch_add(&params->shared->numa_chunk[node], 1); c < n_used*cpe;
+                     c = atomic_fetch_add(&params->shared->numa_chunk[node], 1)) {
+                while (u < c/cpe) { do { ++a; } while (matrix_row_counts[a] == 0); ++u; }
+                if (!iqk_mul_mat_moe(r1 - r0, matrix_row_counts[a], ne00, ne11,
+                            src0->type, (const char *) src0->data + a*nb02 + r0*nb01, nb01,
+                            vec_dot_type, (const char *)wdata_mm, row_size_mm,
+                            (float *)dst->data + r0, nb1, nb2,
+                            matrix_rows + a*ne12, c % cpe, cpe)) goto IQK_MulMat_Not_Available0;
+            }
+            return;
         }
 
         int chunk_id = ith;
@@ -19924,6 +19994,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        for (int n = 0; n < 8; ++n) atomic_store(&params->shared->numa_chunk[n], 0);
     }
 
     ggml_barrier(params);
@@ -19941,6 +20012,28 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     int total_chunks_ug = 0;
     for (int a = 0; a < n_as; a++) {
         if (matrix_row_counts[a] > 0) total_chunks_ug += chunks_per_expert_ug;
+    }
+
+    const int n_numa = src0_2 ? ggml_numa_moe_nodes(params, nr0_base) : 1; // merged up/gate (-muge) not placed
+    if (n_numa > 1) {
+        // node k computes only its row band of every used expert (same scheme as mul_mat_id)
+        const int node = ith % n_numa;
+        const int64_t r0 = ggml_numa_band_row(nr0_base, node, n_numa), r1 = ggml_numa_band_row(nr0_base, node + 1, n_numa);
+        const int cpe    = MAX(1, MIN((nth - node + n_numa - 1)/n_numa, (int)((r1 - r0)/32)));
+        const int n_used = total_chunks_ug/chunks_per_expert_ug;
+        int a = -1, u = -1;
+        for (int c = atomic_fetch_add(&params->shared->numa_chunk[node], 1); c < n_used*cpe;
+                 c = atomic_fetch_add(&params->shared->numa_chunk[node], 1)) {
+            while (u < c/cpe) { do { ++a; } while (matrix_row_counts[a] == 0); ++u; }
+            if (!iqk_moe_fused_up_gate(r1 - r0, matrix_row_counts[a], ne00, ne11, dst->op_params[0],
+                        type, (const char *) src0_1->data + a*nb02 + r0*nb01, (const char *) src0_2->data + a*nb02 + r0*nb01, nb01,
+                        vec_dot_type, (const char *)wdata_ug, row_size_ug,
+                        up_b   ? (const char *) up_b->data   + a*nb41 + r0*sizeof(float) : NULL,
+                        gate_b ? (const char *) gate_b->data + a*nb51 + r0*sizeof(float) : NULL,
+                        (float *)dst->data + r0, nb1, nb2,
+                        matrix_rows + a*ne12, limit, situ_beta, situ_beta_linear, c % cpe, cpe)) GGML_ABORT("fatal error");
+        }
+        return;
     }
 
     int last_a = 0;
@@ -31516,6 +31609,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.numa_chunk              =*/ {0},
     };
 
 #ifdef GGML_USE_OPENMP

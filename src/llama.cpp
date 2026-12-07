@@ -5543,6 +5543,15 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
+                if (ggml_backend_buffer_is_host(buf)) {
+                    // --numa distribute: place the row bands of each expert stack on the node that computes them,
+                    // before the loader touches the pages (merged -muge tensors and views are left alone)
+                    for (auto t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                        if (!t->view_src && strstr(t->name, "_exps.weight") && !strstr(t->name, "gate_up_exps")) {
+                            ggml_numa_bind_experts(t);
+                        }
+                    }
+                }
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();

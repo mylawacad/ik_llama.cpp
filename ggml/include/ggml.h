@@ -974,6 +974,8 @@ extern "C" {
 
     GGML_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
+    // --numa distribute: bind row band k of every expert of a 3-D expert stack to node k (call before first touch)
+    GGML_API bool    ggml_numa_bind_experts(const struct ggml_tensor * t);
 
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
