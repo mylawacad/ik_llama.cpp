@@ -285,6 +285,11 @@ void ggml_barrier_init(void * ptr, size_t num_threads, int batch_size) {
     hierarchical_barrier_init(barrier, num_threads, batch_size, 0, 0);
 }
 
+void ggml_barrier_init_groups(void * ptr, size_t num_threads, int batch_size, size_t group_size) {
+    hierarchical_barrier_t * barrier = (hierarchical_barrier_t *)ptr;
+    hierarchical_barrier_init(barrier, num_threads, batch_size, group_size, 0);
+}
+
 void ggml_barrier_destroy(void * ptr) {
     hierarchical_barrier_t * barrier = (hierarchical_barrier_t *)ptr;
     hierarchical_barrier_destroy(barrier);

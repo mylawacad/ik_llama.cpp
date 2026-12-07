@@ -3230,6 +3230,8 @@ struct ggml_compute_state_shared {
 
     // synchronization primitives
     void * hbt;
+    int numa_nodes;    // > 1: barrier tids are renumbered node by node (see ggml_numa_barrier_init)
+    int numa_tid0[8];  // first barrier tid of each node (8 = GGML_NUMA_MAX_NODES)
 
     ggml_abort_callback abort_callback; // abort ggml_graph_compute when true
     void * abort_callback_data;
@@ -5119,6 +5121,9 @@ inline static void ggml_critical_section_start(void) {
 static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared, int ith) {
     if (shared->n_threads == 1 || !shared->hbt) {
         return;
+    }
+    if (shared->numa_nodes > 1) {
+        ith = shared->numa_tid0[ith % shared->numa_nodes] + ith / shared->numa_nodes;
     }
     ggml_barrier_arrive_and_wait(shared->hbt, ith);
 }
@@ -31582,6 +31587,43 @@ static int     g_hc_n_threads = 0;
 static int     g_hc_n_aff     = 0;
 static int32_t g_hc_aff[GGML_HC_MAX_AFFINITY];
 
+// With --numa distribute worker ith runs on node ith % n_nodes, while the hierarchical barrier groups consecutive
+// tids. The barrier tids are therefore renumbered node by node (first tid of the node + ith / n_nodes), so that a
+// group holds threads of one node and only the group leaders sync across nodes. Token generation (n_batch <= 32)
+// uses one group per node; larger batches keep the group size chosen by ggml_barrier_init. Same conditions as the
+// other --numa distribute paths: >= 2 nodes and no explicit CPU affinity list.
+// GGML_NUMA_BARRIER_GROUP=n sets the group size for all batches; GGML_NUMA_BARRIER_GROUP=0 turns the renumbering off.
+static void ggml_numa_barrier_init(struct ggml_compute_state_shared * shared, void * barrier_data) {
+    static int env_group = -2; // -2 = not read yet, -1 = not set
+    if (env_group == -2) {
+        const char * s = getenv("GGML_NUMA_BARRIER_GROUP");
+        env_group = s ? atoi(s) : -1;
+    }
+    const int n_threads = shared->n_threads;
+    const int n_nodes   = (int) g_state.numa.n_nodes;
+    const struct ggml_cplan * cplan = shared->cplan;
+    shared->numa_nodes = 0;
+    if (env_group == 0 || n_nodes < 2 || n_threads < n_nodes || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE ||
+        (cplan && cplan->cpu_affinity && cplan->n_cpu_affinity > 0)) {
+        ggml_barrier_init(barrier_data, n_threads, shared->n_batch);
+        return;
+    }
+    for (int k = 0, tid = 0; k < n_nodes; ++k) {
+        shared->numa_tid0[k] = tid;
+        tid += (n_threads - k + n_nodes - 1) / n_nodes; // threads ith with ith % n_nodes == k
+    }
+    shared->numa_nodes = n_nodes;
+    const int per_node = (n_threads + n_nodes - 1) / n_nodes;
+    const size_t group_size = env_group > 0 ? (size_t) env_group : shared->n_batch <= 32 ? (size_t) per_node : 0;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "%s: barrier groups by NUMA node (%d nodes, %d threads, token generation group size %d; GGML_NUMA_BARRIER_GROUP=0 disables)\n",
+                __func__, n_nodes, n_threads, env_group > 0 ? env_group : per_node);
+    }
+    ggml_barrier_init_groups(barrier_data, n_threads, shared->n_batch, group_size);
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
@@ -31605,6 +31647,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.n_threads               =*/ n_threads,
         /*.n_batch                 =*/ cgraph->n_batch,
         /*.hbt                     =*/ NULL,
+        /*.numa_nodes              =*/ 0,
+        /*.numa_tid0               =*/ {0},
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
@@ -31628,9 +31672,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
-                ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
-                state_shared.hbt = barrier_data;
                 state_shared.n_threads = n_threads;
+                ggml_numa_barrier_init(&state_shared, barrier_data);
+                state_shared.hbt = barrier_data;
             }
 
             struct ggml_compute_state worker = {
@@ -31664,7 +31708,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         };
     }
     if (n_threads > 1) {
-        ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+        ggml_numa_barrier_init(&state_shared, barrier_data);
         state_shared.hbt = barrier_data;
     }
 
