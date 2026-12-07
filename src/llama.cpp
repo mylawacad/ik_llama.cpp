@@ -5885,11 +5885,15 @@ static bool llm_load_tensors(
     llm_load_hadamard(ml, model);
 
     if (!dry_run) {
-        // --numa distribute: one copy per NUMA node of the attention projections and the output matrix, made after
-        // every in-place change above; CPU mul_mat workers read the copy of their own node (experts are banded instead)
+        // --numa distribute: one copy per NUMA node of the dense weights read for every token (attention projections,
+        // dense and shared-expert FFN, expert router, output matrix), made after every in-place change above; CPU
+        // mul_mat workers read the copy of their own node (experts are banded instead)
         std::vector<ggml_tensor *> dense;
         for (auto & layer : model.layers) {
-            for (ggml_tensor * t : { layer.wqkv, layer.wq, layer.wk, layer.wv, layer.wo }) dense.push_back(t);
+            for (ggml_tensor * t : { layer.wqkv, layer.wq, layer.wk, layer.wv, layer.wo,
+                                     layer.ffn_gate, layer.ffn_down, layer.ffn_up,
+                                     layer.ffn_gate_shexp, layer.ffn_down_shexp, layer.ffn_up_shexp,
+                                     layer.ffn_gate_inp }) dense.push_back(t);
         }
         dense.push_back(model.output);
         size_t n_copied = 0, bytes = 0, bytes_off = 0, bytes_on[8] = { 0 }; // 8 = GGML_NUMA_MAX_NODES
