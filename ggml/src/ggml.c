@@ -41,6 +41,7 @@
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #include <linux/mempolicy.h>
+#include <sys/mman.h>
 #endif
 
 #define IK_PRINT_TIMING 0
@@ -5324,6 +5325,102 @@ bool ggml_numa_bind_experts(const struct ggml_tensor * t) {
     UNUSED(t);
     return false;
 #endif
+}
+
+// NUMA-local dense weights: copy k of a registered tensor lives on node k (MPOL_BIND before the first touch, then memcpy,
+// then read-only) and is read by the workers of node k (with --numa distribute worker ith runs on node ith % n_nodes).
+// Registered once at load, released when the model buffer is freed; compute threads only read the table.
+#define GGML_NUMA_COPY_MAX 1024
+struct ggml_numa_copy {
+    const void * data;                       // tensor->data of the original
+    size_t       size;                       // bytes copied (ggml_nbytes of the original)
+    size_t       alloc;                      // bytes mapped per copy (whole pages)
+    void       * copy[GGML_NUMA_MAX_NODES];  // copy k, on node k
+};
+static struct ggml_numa_copy g_numa_copy[GGML_NUMA_COPY_MAX];
+static int g_numa_copy_n = 0;
+
+#if defined(__gnu_linux__) && defined(SYS_mbind) && defined(SYS_move_pages)
+// bytes of [p, p + alloc) that move_pages (query mode: nodes = NULL) reports on node `node`
+static size_t ggml_numa_bytes_on_node(const void * p, size_t alloc, size_t pg, int node) {
+    enum { N_QUERY = 1024 };
+    void * pages[N_QUERY];
+    int    status[N_QUERY];
+    size_t on = 0;
+    for (size_t off = 0; off < alloc; ) {
+        unsigned long cnt = 0;
+        for (; cnt < N_QUERY && off < alloc; ++cnt, off += pg) pages[cnt] = (void *) ((uintptr_t) p + off);
+        if (syscall(SYS_move_pages, 0, cnt, pages, NULL, status, 0) != 0) return 0;
+        for (unsigned long i = 0; i < cnt; ++i) if (status[i] == node) on += pg;
+    }
+    return on;
+}
+#endif
+
+size_t ggml_numa_copy_tensor(const struct ggml_tensor * t, size_t * bytes_on_node, size_t * bytes_off_node) {
+#if defined(__gnu_linux__) && defined(SYS_mbind) && defined(SYS_move_pages)
+    const int n = (int) g_state.numa.n_nodes;
+    if (n < 2 || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE || !t->data || !ggml_is_contiguous(t) ||
+        g_numa_copy_n >= GGML_NUMA_COPY_MAX || getenv("GGML_NUMA_NO_COPY")) {
+        return 0;
+    }
+    for (int i = 0; i < g_numa_copy_n; ++i) {
+        if (g_numa_copy[i].data == t->data) return 0;
+    }
+    const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+    struct ggml_numa_copy c = { t->data, ggml_nbytes(t), (ggml_nbytes(t) + pg - 1) & ~(pg - 1), { NULL } };
+    for (int k = 0; k < n; ++k) {
+        void * p = mmap(NULL, c.alloc, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const unsigned long mask = 1ul << k;
+        if (p == MAP_FAILED || syscall(SYS_mbind, p, (unsigned long) c.alloc, (unsigned long) MPOL_BIND,
+                                       &mask, (unsigned long) (8*sizeof(mask)), 0ul) != 0) {
+            if (p != MAP_FAILED) munmap(p, c.alloc);
+            for (int j = 0; j < k; ++j) munmap(c.copy[j], c.alloc);
+            return 0;
+        }
+        memcpy(p, t->data, c.size);
+        mprotect(p, c.alloc, PROT_READ);
+        c.copy[k] = p;
+        const size_t on = ggml_numa_bytes_on_node(p, c.alloc, pg, k);
+        bytes_on_node[k] += on;
+        *bytes_off_node  += c.alloc - on;
+    }
+    g_numa_copy[g_numa_copy_n++] = c;
+    return c.size;
+#else
+    UNUSED(t); UNUSED(bytes_on_node); UNUSED(bytes_off_node);
+    return 0;
+#endif
+}
+
+void ggml_numa_copy_release(const void * base, size_t size) {
+    for (int i = 0; i < g_numa_copy_n; ) {
+        const char * d = (const char *) g_numa_copy[i].data;
+        if (d >= (const char *) base && d < (const char *) base + size) {
+#if defined(__gnu_linux__)
+            for (int k = 0; k < GGML_NUMA_MAX_NODES; ++k) {
+                if (g_numa_copy[i].copy[k]) munmap(g_numa_copy[i].copy[k], g_numa_copy[i].alloc);
+            }
+#endif
+            g_numa_copy[i] = g_numa_copy[--g_numa_copy_n];
+        } else {
+            ++i;
+        }
+    }
+}
+
+// the data pointer a worker should read src0 from: its own node's copy if src0 (or a view at its start that fits
+// inside it) is registered, the original otherwise; explicit CPU affinity breaks ith % n_nodes, so it disables this
+static inline const void * ggml_numa_local_data(const struct ggml_compute_params * params, const struct ggml_tensor * t) {
+    if (g_numa_copy_n == 0 || (params->shared->cplan && params->shared->cplan->cpu_affinity && params->shared->cplan->n_cpu_affinity > 0)) {
+        return t->data;
+    }
+    for (int i = 0; i < g_numa_copy_n; ++i) {
+        if (g_numa_copy[i].data == t->data) {
+            return ggml_nbytes(t) <= g_numa_copy[i].size ? g_numa_copy[i].copy[params->ith % (int) g_state.numa.n_nodes] : t->data;
+        }
+    }
+    return t->data;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -19197,6 +19294,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const void * wdata = (src1->type == vec_dot_type) ? src1->data : (char *)params->wdata;
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+    const char * src0_data = (const char *) ggml_numa_local_data(params, src0);
 
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
@@ -19226,7 +19324,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 const int64_t i2 = i12;
                 const int64_t i3 = i13;
 
-                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
+                const char * src0_row = src0_data + (0 + i02 * nb02 + i03 * nb03);
 
                 // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
                 //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
@@ -19277,6 +19375,7 @@ static int ggml_compute_forward_mul_mat(
     const int nth = params->nth;
 
     const enum ggml_type type = src0->type;
+    const void * src0_data = ggml_numa_local_data(params, src0);
 
     enum ggml_type           const vec_dot_type         = ggml_mul_mat_vec_dot_type(src0, ne11, GGML_OP_MUL_MAT);
     ggml_from_float_t        const from_float           = type_traits[vec_dot_type].from_float;
@@ -19311,7 +19410,7 @@ static int ggml_compute_forward_mul_mat(
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
         if (iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
-                    src0->type, src0->data, nb01,
+                    src0->type, src0_data, nb01,
                     src1->type, src1->data, nb11,
                     (float *)dst->data, nb1/sizeof(float), ith, nth)) return node_n;
     }
@@ -19382,7 +19481,7 @@ static int ggml_compute_forward_mul_mat(
         if (iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,
                     nb2/sizeof(float), nb3/sizeof(float),
-                    src0->type, src0->data, nb01,
+                    src0->type, src0_data, nb01,
                     vec_dot_type, wdata, row_size,
                     (float *)dst->data, nb1/sizeof(float), ith, nth)) {
             if (!cgraph || type == GGML_TYPE_F8_E4M3_KS) return node_n;
@@ -19399,7 +19498,7 @@ static int ggml_compute_forward_mul_mat(
                 if (!iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
                     src0_next->ne[2], src0_next->ne[3], ne12, ne13, src0_next->nb[2], src0_next->nb[3], row_size*ne11, row_size*ne11*ne12,
                     dst_next->nb[2]/sizeof(float), dst_next->nb[3]/sizeof(float),
-                    src0_next->type, src0_next->data, src0_next->nb[1],
+                    src0_next->type, ggml_numa_local_data(params, src0_next), src0_next->nb[1],
                     vec_dot_type, wdata, row_size,
                     (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth)) break;
                 ++node_n;
@@ -19466,12 +19565,12 @@ static int ggml_compute_forward_mul_mat(
 
         // If there are more than three rows in src1, use gemm; otherwise, use gemv.
         if (gemm && (ne11 > 3)) {
-            gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0->data + src0_start * nb01,
+            gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0_data + src0_start * nb01,
                  (const char *) src1_wdata, ne11 - ne11 % 4, src0_end - src0_start);
         }
         for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
             gemv(ne00, (float *)((char *) dst->data + (iter * nb1)) + src0_start, ne01,
-                 (const char *) src0->data + src0_start * nb01, (const char *) src1_wdata + (src1_col_stride * iter), 1,
+                 (const char *) src0_data + src0_start * nb01, (const char *) src1_wdata + (src1_col_stride * iter), 1,
                  src0_end - src0_start);
         }
         return node_n;
