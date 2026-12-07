@@ -5544,11 +5544,15 @@ static bool llm_load_tensors(
                 }
                 model.bufs.push_back(buf);
                 if (ggml_backend_buffer_is_host(buf)) {
-                    // --numa distribute: place the row bands of each expert stack on the node that computes them,
-                    // before the loader touches the pages (merged -muge tensors and views are left alone)
+                    // --numa distribute: place the row bands of each expert stack and of each 2-D weight on the node
+                    // whose threads compute them (expert bands: mul_mat_id; 2-D weights: the contiguous row split of
+                    // mul_mat over contiguous thread blocks), before the loader touches the pages
+                    // (merged -muge tensors, the token embeddings and views are left alone)
                     for (auto t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
                         if (!t->view_src && strstr(t->name, "_exps.weight") && !strstr(t->name, "gate_up_exps")) {
-                            ggml_numa_bind_experts(t);
+                            ggml_numa_bind_rows(t);
+                        } else if (!t->view_src && ggml_n_dims(t) == 2 && strstr(t->name, ".weight") && !strstr(t->name, "token_embd")) {
+                            ggml_numa_bind_rows(t);
                         }
                     }
                 }
