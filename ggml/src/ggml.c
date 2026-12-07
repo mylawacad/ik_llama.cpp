@@ -3230,8 +3230,6 @@ struct ggml_compute_state_shared {
 
     // synchronization primitives
     void * hbt;
-    int numa_nodes;    // > 1: barrier tids are renumbered node by node (see ggml_numa_barrier_init)
-    int numa_tid0[8];  // first barrier tid of each node (8 = GGML_NUMA_MAX_NODES)
 
     ggml_abort_callback abort_callback; // abort ggml_graph_compute when true
     void * abort_callback_data;
@@ -5122,9 +5120,6 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared, 
     if (shared->n_threads == 1 || !shared->hbt) {
         return;
     }
-    if (shared->numa_nodes > 1) {
-        ith = shared->numa_tid0[ith % shared->numa_nodes] + ith / shared->numa_nodes;
-    }
     ggml_barrier_arrive_and_wait(shared->hbt, ith);
 }
 static void ggml_barrier(const struct ggml_compute_params * params) {
@@ -5262,8 +5257,19 @@ bool ggml_is_numa(void) {
     return g_state.numa.n_nodes > 1;
 }
 
+// --numa distribute pins the threads in contiguous blocks, one per node, larger blocks first: with q = nth / n and
+// r = nth % n, node k runs threads [k*q + min(k, r), (k+1)*q + min(k+1, r)) (ikawrakow, discussion #1245).
+static inline int ggml_numa_node_of(int ith, int nth, int n) {
+    const int q = nth / n, r = nth % n;
+    return ith < r*(q + 1) ? ith / (q + 1) : r + (ith - r*(q + 1)) / q;
+}
+
+static inline int ggml_numa_node_nth(int k, int nth, int n) {
+    return nth / n + (k < nth % n);
+}
+
 // NUMA-local MoE: rows [band_row(k), band_row(k+1)) of every expert live on node k and are
-// computed only by the workers of node k (with --numa distribute worker ith runs on node ith % n_nodes).
+// computed only by the workers of node k (ggml_numa_node_of).
 // Band edges are multiples of 32 rows, so every band holds whole iqk row groups (num_rows <= 16).
 static bool g_numa_moe_split = false;
 
@@ -19659,9 +19665,9 @@ static void ggml_compute_forward_mul_mat_id(
         const int n_numa = ggml_numa_moe_nodes(params, ne01);
         if (n_numa > 1) {
             // node k computes only its row band of every used expert, from its own chunk counter
-            const int node = ith % n_numa;
+            const int node = ggml_numa_node_of(ith, nth, n_numa);
             const int64_t r0 = ggml_numa_band_row(ne01, node, n_numa), r1 = ggml_numa_band_row(ne01, node + 1, n_numa);
-            const int cpe    = MAX(1, MIN((nth - node + n_numa - 1)/n_numa, (int)((r1 - r0)/32)));
+            const int cpe    = MAX(1, MIN(ggml_numa_node_nth(node, nth, n_numa), (int)((r1 - r0)/32)));
             const int n_used = total_chunks/chunks_per_expert;
             int a = -1, u = -1;
             for (int c = atomic_fetch_add(&params->shared->numa_chunk[node], 1); c < n_used*cpe;
@@ -20022,9 +20028,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     const int n_numa = src0_2 ? ggml_numa_moe_nodes(params, nr0_base) : 1; // merged up/gate (-muge) not placed
     if (n_numa > 1) {
         // node k computes only its row band of every used expert (same scheme as mul_mat_id)
-        const int node = ith % n_numa;
+        const int node = ggml_numa_node_of(ith, nth, n_numa);
         const int64_t r0 = ggml_numa_band_row(nr0_base, node, n_numa), r1 = ggml_numa_band_row(nr0_base, node + 1, n_numa);
-        const int cpe    = MAX(1, MIN((nth - node + n_numa - 1)/n_numa, (int)((r1 - r0)/32)));
+        const int cpe    = MAX(1, MIN(ggml_numa_node_nth(node, nth, n_numa), (int)((r1 - r0)/32)));
         const int n_used = total_chunks_ug/chunks_per_expert_ug;
         int a = -1, u = -1;
         for (int c = atomic_fetch_add(&params->shared->numa_chunk[node], 1); c < n_used*cpe;
@@ -30912,7 +30918,7 @@ typedef int ggml_lock_t;
 
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
-static void set_numa_thread_affinity(int thread_n) {
+static void set_numa_thread_affinity(int thread_n, int n_threads) {
     if (!ggml_is_numa()) {
         return;
     }
@@ -30924,7 +30930,7 @@ static void set_numa_thread_affinity(int thread_n) {
     switch(g_state.numa.numa_strategy) {
         case GGML_NUMA_STRATEGY_DISTRIBUTE:
             // run thread on node_num thread_n / (threads per node)
-            node_num = thread_n % g_state.numa.n_nodes;
+            node_num = ggml_numa_node_of(thread_n, n_threads, g_state.numa.n_nodes);
             break;
         case GGML_NUMA_STRATEGY_ISOLATE:
             // run thread on current_node
@@ -31010,7 +31016,7 @@ static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
 #else
 // TODO: Windows etc.
 // (the linux implementation may also work on BSD, someone should test)
-static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
+static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
 static void clear_numa_thread_affinity(void) {}
 static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) { UNUSED(cplan); UNUSED(thread_n); }
 #endif
@@ -31533,7 +31539,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = state->shared->cgraph;
     const struct ggml_cplan  * cplan  = state->shared->cplan;
 
-    set_numa_thread_affinity(state->ith);
+    set_numa_thread_affinity(state->ith, state->shared->n_threads);
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
 
     struct ggml_compute_params params = {
@@ -31587,12 +31593,13 @@ static int     g_hc_n_threads = 0;
 static int     g_hc_n_aff     = 0;
 static int32_t g_hc_aff[GGML_HC_MAX_AFFINITY];
 
-// With --numa distribute worker ith runs on node ith % n_nodes, while the hierarchical barrier groups consecutive
-// tids. The barrier tids are therefore renumbered node by node (first tid of the node + ith / n_nodes), so that a
-// group holds threads of one node and only the group leaders sync across nodes. Token generation (n_batch <= 32)
-// uses one group per node; larger batches keep the group size chosen by ggml_barrier_init. Same conditions as the
-// other --numa distribute paths: >= 2 nodes and no explicit CPU affinity list.
-// GGML_NUMA_BARRIER_GROUP=n sets the group size for all batches; GGML_NUMA_BARRIER_GROUP=0 turns the renumbering off.
+// With --numa distribute the threads of a node are a contiguous block (ggml_numa_node_of), and the hierarchical
+// barrier groups consecutive tids: with a group size equal to the largest block, every group is one node (exact for
+// 2 nodes; with more nodes and a thread count not divisible by them a group can span two nodes), and only the group
+// leaders sync across nodes. Token generation (n_batch <= 32) uses one group per node; larger batches keep the group
+// size chosen by ggml_barrier_init. Same conditions as the other --numa distribute paths: >= 2 nodes and no explicit
+// CPU affinity list. GGML_NUMA_BARRIER_GROUP=n sets the group size for all batches; GGML_NUMA_BARRIER_GROUP=0 keeps
+// the grouping of ggml_barrier_init.
 static void ggml_numa_barrier_init(struct ggml_compute_state_shared * shared, void * barrier_data) {
     static int env_group = -2; // -2 = not read yet, -1 = not set
     if (env_group == -2) {
@@ -31602,17 +31609,11 @@ static void ggml_numa_barrier_init(struct ggml_compute_state_shared * shared, vo
     const int n_threads = shared->n_threads;
     const int n_nodes   = (int) g_state.numa.n_nodes;
     const struct ggml_cplan * cplan = shared->cplan;
-    shared->numa_nodes = 0;
     if (env_group == 0 || n_nodes < 2 || n_threads < n_nodes || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE ||
         (cplan && cplan->cpu_affinity && cplan->n_cpu_affinity > 0)) {
         ggml_barrier_init(barrier_data, n_threads, shared->n_batch);
         return;
     }
-    for (int k = 0, tid = 0; k < n_nodes; ++k) {
-        shared->numa_tid0[k] = tid;
-        tid += (n_threads - k + n_nodes - 1) / n_nodes; // threads ith with ith % n_nodes == k
-    }
-    shared->numa_nodes = n_nodes;
     const int per_node = (n_threads + n_nodes - 1) / n_nodes;
     const size_t group_size = env_group > 0 ? (size_t) env_group : shared->n_batch <= 32 ? (size_t) per_node : 0;
     static bool logged = false;
@@ -31647,8 +31648,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.n_threads               =*/ n_threads,
         /*.n_batch                 =*/ cgraph->n_batch,
         /*.hbt                     =*/ NULL,
-        /*.numa_nodes              =*/ 0,
-        /*.numa_tid0               =*/ {0},
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
@@ -31762,7 +31761,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     {
         const int ith = omp_get_thread_num();
         const int nth = omp_get_num_threads();
-        set_numa_thread_affinity(ith);
+        set_numa_thread_affinity(ith, nth);
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
             const int cpu = g_hc_aff[ith % g_hc_n_aff];
