@@ -5286,11 +5286,11 @@ static int ggml_numa_moe_nodes(const struct ggml_compute_params * params, int64_
     return 1;
 }
 
-bool ggml_numa_bind_experts(const struct ggml_tensor * t) {
+bool ggml_numa_bind_rows(const struct ggml_tensor * t) {
 #if defined(__gnu_linux__) && defined(SYS_mbind)
     const int n = (int) g_state.numa.n_nodes;
     if (n < 2 || g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_DISTRIBUTE || !t->data ||
-        t->ne[2] < 2 || t->ne[3] != 1 || t->ne[1] < 32*n || t->nb[2] != t->ne[1]*t->nb[1]) {
+        t->ne[3] != 1 || t->ne[1] < 32*n || t->nb[2] != t->ne[1]*t->nb[1]) {
         return false;
     }
     const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
@@ -5306,7 +5306,9 @@ bool ggml_numa_bind_experts(const struct ggml_tensor * t) {
             }
         }
     }
-    g_numa_moe_split = true;
+    if (t->ne[2] > 1) {
+        g_numa_moe_split = true;
+    }
     return true;
 #else
     UNUSED(t);
